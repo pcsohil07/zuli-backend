@@ -5,6 +5,7 @@ const mongoose = require("mongoose");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const webpush = require("./webpush");
 
 const app = express();
 
@@ -30,6 +31,15 @@ if (!TOKEN_SECRET) {
 if (!ADMIN_PASSWORD) {
   console.error("\u274c ADMIN_PASSWORD missing \u2014 set it in your environment variables");
   process.exit(1);
+}
+
+// ---- Web Push (VAPID) config: optional. Push is disabled until set. ----
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY;
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:admin@zulicosmetics.app";
+const PUSH_ENABLED = !!(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+if (!PUSH_ENABLED) {
+  console.warn("Push disabled - set VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY to enable notifications");
 }
 
 mongoose
@@ -186,6 +196,35 @@ const orderSchema = new mongoose.Schema(
 
 const Order = mongoose.models.Order || mongoose.model("Order", orderSchema);
 
+// ---- Push subscription model (one row per installed device) ----
+const pushSubSchema = new mongoose.Schema(
+  {
+    endpoint: { type: String, unique: true },
+    keys: { p256dh: String, auth: String },
+    phone: String, // optional: lets us target order updates to a customer later
+    ua: String,
+  },
+  { timestamps: true }
+);
+const PushSub = mongoose.models.PushSub || mongoose.model("PushSub", pushSubSchema);
+
+// Tracks in-progress carts so we can send a gentle "you left items" reminder.
+const abandonedCartSchema = new mongoose.Schema(
+  {
+    endpoint: { type: String, unique: true },
+    keys: { p256dh: String, auth: String },
+    phone: String,
+    items: [{ name: String, qty: Number }],
+    count: { type: Number, default: 0 },
+    notified: { type: Boolean, default: false },
+    ordered: { type: Boolean, default: false },
+  },
+  { timestamps: true }
+);
+const AbandonedCart =
+  mongoose.models.AbandonedCart ||
+  mongoose.model("AbandonedCart", abandonedCartSchema);
+
 // ============================================================
 // CHECK FIRST ORDER
 // ============================================================
@@ -299,6 +338,17 @@ app.post("/order", async (req, res) => {
       finalTotal: finalTotal,
       discountApplied: discount > 0,
     });
+
+    // Fire-and-forget: instant "order confirmed" buzz + stop cart reminders.
+    try {
+      notifyPhone(cleanPhone, {
+        title: "Order Confirmed \ud83c\udf89",
+        body: "Thank you! We received your ZULI order " + finalOrderId + ". We'll ping you when it ships \ud83d\udc9b",
+        url: "/track.html",
+        icon: "/icons/icon-192.png",
+      }).catch(() => {});
+      AbandonedCart.updateMany({ phone: cleanPhone }, { ordered: true }).catch(() => {});
+    } catch (e) {}
   } catch (error) {
     if (error && error.code === 11000) {
       return res.status(400).json({ message: "Duplicate order ID \u274c" });
@@ -386,15 +436,300 @@ app.delete("/order/:id", requireAdmin, async (req, res) => {
   }
 });
 
+// Send a push to every device tied to one phone number. Safe no-op if push
+// is disabled, the phone is empty, or that customer never enabled alerts.
+async function notifyPhone(phone, payload) {
+  if (!PUSH_ENABLED || !phone) return { sent: 0 };
+  const clean = String(phone).replace(/\D/g, "").slice(-10);
+  if (!clean) return { sent: 0 };
+  const subs = await PushSub.find({ phone: clean });
+  if (!subs.length) return { sent: 0 };
+  const vapid = {
+    publicKey: VAPID_PUBLIC_KEY,
+    privateKey: VAPID_PRIVATE_KEY,
+    subject: VAPID_SUBJECT,
+  };
+  const body = JSON.stringify(payload);
+  const dead = [];
+  let sent = 0;
+  await Promise.all(
+    subs.map((s) =>
+      webpush
+        .sendNotification({ endpoint: s.endpoint, keys: s.keys }, body, { vapid })
+        .then((r) => {
+          if (r.gone) dead.push(s.endpoint);
+          else if (r.statusCode >= 200 && r.statusCode < 300) sent++;
+        })
+        .catch(() => {})
+    )
+  );
+  if (dead.length) await PushSub.deleteMany({ endpoint: { $in: dead } });
+  return { sent };
+}
+
+// Friendly auto-messages sent to the customer when you change order status.
+const ORDER_STATUS_MESSAGES = {
+  Shipped: {
+    title: "Order Shipped \ud83d\udce6",
+    body: "Great news! Your ZULI order is on its way \ud83d\udc9b",
+  },
+  "Out for Delivery": {
+    title: "Out for Delivery \ud83d\ude9a",
+    body: "Your ZULI order arrives today \u2014 keep your phone handy!",
+  },
+  Delivered: {
+    title: "Delivered \u2705",
+    body: "Your ZULI order has arrived. Hope you love it \ud83d\udc95",
+  },
+  Cancelled: {
+    title: "Order Cancelled",
+    body: "Your ZULI order was cancelled. Questions? Tap to reach us.",
+  },
+};
+
 app.put("/order/:id", requireAdmin, async (req, res) => {
   try {
     const { status } = req.body || {};
-    await Order.findByIdAndUpdate(req.params.id, { status: status || "Pending" });
+    const newStatus = status || "Pending";
+    // findByIdAndUpdate returns the PRE-update doc, so order.status is the old one.
+    const order = await Order.findByIdAndUpdate(req.params.id, { status: newStatus });
     res.json({ message: "Status updated \u2705" });
+
+    // Fire-and-forget: auto-notify the customer on key status changes.
+    try {
+      if (order && order.phone && order.status !== newStatus) {
+        const msg = ORDER_STATUS_MESSAGES[newStatus];
+        if (msg) {
+          notifyPhone(order.phone, {
+            title: msg.title,
+            body: msg.body,
+            url: "/track.html",
+            icon: "/icons/icon-192.png",
+          }).catch(() => {});
+        }
+      }
+    } catch (e) {}
   } catch (error) {
     res.status(500).json({ message: "Update error \u274c" });
   }
 });
+
+// ============================================================
+// PUSH NOTIFICATIONS (self-contained web-push, no external deps)
+// ============================================================
+
+// Frontend fetches the VAPID public key so the browser can subscribe.
+app.get("/push/public-key", (req, res) => {
+  if (!PUSH_ENABLED) return res.status(503).json({ enabled: false });
+  res.json({ enabled: true, publicKey: VAPID_PUBLIC_KEY });
+});
+
+// Save (or refresh) a browser push subscription.
+app.post("/push/subscribe", async (req, res) => {
+  try {
+    const { subscription, phone } = req.body || {};
+    if (!subscription || !subscription.endpoint || !subscription.keys) {
+      return res.status(400).json({ message: "Invalid subscription" });
+    }
+    const cleanPhone = phone ? String(phone).replace(/\D/g, "").slice(-10) : "";
+    await PushSub.findOneAndUpdate(
+      { endpoint: subscription.endpoint },
+      {
+        endpoint: subscription.endpoint,
+        keys: {
+          p256dh: subscription.keys.p256dh,
+          auth: subscription.keys.auth,
+        },
+        phone: cleanPhone,
+        ua: String(req.headers["user-agent"] || "").slice(0, 200),
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    res.json({ success: true });
+  } catch (err) {
+    console.error("push subscribe error:", err && err.message);
+    res.status(500).json({ message: "Subscribe failed" });
+  }
+});
+
+// Remove a subscription (user turned notifications off / uninstalled).
+app.post("/push/unsubscribe", async (req, res) => {
+  try {
+    const { endpoint } = req.body || {};
+    if (endpoint) await PushSub.deleteOne({ endpoint });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ message: "Unsubscribe failed" });
+  }
+});
+
+// ADMIN: how many devices are subscribed.
+app.get("/push/count", requireAdmin, async (req, res) => {
+  try {
+    res.json({ count: await PushSub.countDocuments() });
+  } catch (e) {
+    res.status(500).json({ count: 0 });
+  }
+});
+
+// ADMIN: broadcast a notification to every subscribed device.
+app.post("/push/send", requireAdmin, async (req, res) => {
+  if (!PUSH_ENABLED) {
+    return res.status(503).json({ message: "Push not configured on server" });
+  }
+  try {
+    const { title, body, url, icon } = req.body || {};
+    if (!title || !body) {
+      return res.status(400).json({ message: "Title and message are required" });
+    }
+    const payload = JSON.stringify({
+      title: String(title).slice(0, 120),
+      body: String(body).slice(0, 300),
+      url: url ? String(url).slice(0, 300) : "/",
+      icon: icon ? String(icon).slice(0, 300) : "/icons/icon-192.png",
+    });
+    const subs = await PushSub.find();
+    const vapid = {
+      publicKey: VAPID_PUBLIC_KEY,
+      privateKey: VAPID_PRIVATE_KEY,
+      subject: VAPID_SUBJECT,
+    };
+    let sent = 0,
+      removed = 0,
+      failed = 0;
+    const dead = [];
+    await Promise.all(
+      subs.map((s) =>
+        webpush
+          .sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload, { vapid })
+          .then((r) => {
+            if (r.gone) {
+              dead.push(s.endpoint);
+              removed++;
+            } else if (r.statusCode >= 200 && r.statusCode < 300) {
+              sent++;
+            } else {
+              failed++;
+            }
+          })
+          .catch(() => {
+            failed++;
+          })
+      )
+    );
+    if (dead.length) await PushSub.deleteMany({ endpoint: { $in: dead } });
+    res.json({ success: true, total: subs.length, sent, removed, failed });
+  } catch (err) {
+    console.error("push send error:", err && err.message);
+    res.status(500).json({ message: "Send failed" });
+  }
+});
+
+// ============================================================
+// ABANDONED CART REMINDERS (free, self-contained)
+// ============================================================
+const ABANDONED_DELAY_MS =
+  Number(process.env.ABANDONED_DELAY_MS) || 2 * 60 * 60 * 1000; // 2 hours
+let _lastCartScan = 0;
+
+// Frontend calls this whenever the cart changes (only for devices with push on).
+app.post("/cart/track", async (req, res) => {
+  try {
+    const { subscription, phone, items } = req.body || {};
+    if (!subscription || !subscription.endpoint || !subscription.keys) {
+      return res.status(400).json({ message: "No subscription" });
+    }
+    const list = Array.isArray(items)
+      ? items.slice(0, 50).map((it) => ({
+          name: String(it && it.name ? it.name : "item").slice(0, 120),
+          qty: Number(it && it.qty) > 0 ? Number(it.qty) : 1,
+        }))
+      : [];
+    let count = 0;
+    list.forEach((it) => (count += it.qty));
+    const cleanPhone = phone ? String(phone).replace(/\D/g, "").slice(-10) : "";
+
+    if (count <= 0) {
+      // Empty cart -> stop reminders for this device.
+      await AbandonedCart.deleteOne({ endpoint: subscription.endpoint });
+      return res.json({ success: true, tracking: false });
+    }
+
+    await AbandonedCart.findOneAndUpdate(
+      { endpoint: subscription.endpoint },
+      {
+        endpoint: subscription.endpoint,
+        keys: {
+          p256dh: subscription.keys.p256dh,
+          auth: subscription.keys.auth,
+        },
+        phone: cleanPhone,
+        items: list,
+        count: count,
+        notified: false,
+        ordered: false,
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    // Opportunistically scan on real traffic (Render free tier sleeps when idle).
+    maybeScanCarts();
+    res.json({ success: true, tracking: true });
+  } catch (err) {
+    res.status(500).json({ message: "track failed" });
+  }
+});
+
+// Send a reminder to every cart left untouched for ABANDONED_DELAY_MS.
+async function runAbandonedCartScan() {
+  if (!PUSH_ENABLED) return;
+  const cutoff = new Date(Date.now() - ABANDONED_DELAY_MS);
+  const carts = await AbandonedCart.find({
+    notified: false,
+    ordered: false,
+    count: { $gt: 0 },
+    updatedAt: { $lt: cutoff },
+  }).limit(200);
+  if (!carts.length) return;
+  const vapid = {
+    publicKey: VAPID_PUBLIC_KEY,
+    privateKey: VAPID_PRIVATE_KEY,
+    subject: VAPID_SUBJECT,
+  };
+  for (const c of carts) {
+    const payload = JSON.stringify({
+      title: "You left something behind \ud83d\udc84",
+      body:
+        c.count === 1
+          ? "Your ZULI pick is still in your cart \u2014 grab it before it's gone!"
+          : "Your " + c.count + " ZULI faves are waiting in your cart \u2014 checkout now!",
+      url: "/cart.html",
+      icon: "/icons/icon-192.png",
+    });
+    try {
+      const r = await webpush.sendNotification(
+        { endpoint: c.endpoint, keys: c.keys },
+        payload,
+        { vapid }
+      );
+      if (r.gone) {
+        await AbandonedCart.deleteOne({ endpoint: c.endpoint });
+        await PushSub.deleteOne({ endpoint: c.endpoint });
+        continue;
+      }
+    } catch (e) {}
+    c.notified = true;
+    await c.save();
+  }
+}
+
+// Throttled trigger so we don't scan on every single request.
+function maybeScanCarts() {
+  const now = Date.now();
+  if (now - _lastCartScan < 5 * 60 * 1000) return;
+  _lastCartScan = now;
+  runAbandonedCartScan().catch(() => {});
+}
 
 // ============================================================
 // HEALTH + START
@@ -403,3 +738,6 @@ app.get("/", (req, res) => res.send("ZULI Backend Running \ud83d\ude80"));
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log("Server running on port", PORT));
+
+// Background sweep for abandoned carts (runs while the server is awake).
+setInterval(() => runAbandonedCartScan().catch(() => {}), 15 * 60 * 1000);
