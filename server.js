@@ -495,7 +495,7 @@ app.post("/order", async (req, res) => {
       status: { $ne: "Cancelled" },
     }).select("_id");
 
-<<<<<<< HEAD
+
     // 1) First-order 10% discount, verified server-side.
     let firstOrderDiscount = 0;
     if (!existingOrder) {
@@ -503,11 +503,8 @@ app.post("/order", async (req, res) => {
         (subtotal + deliveryCharge) * FIRST_ORDER_DISCOUNT
       );
     }
-=======
-    // First-order 10% is delivered via the ZULI10 coupon (firstOrderOnly),
-    // NOT auto-applied. The customer must enter a valid coupon to get a discount.
-    let firstOrderDiscount = 0;
->>>>>>> b1b0637 (Make first order discount coupon based)
+
+
 
     // 2) Coupon discount, verified server-side (one number = one coupon).
     let couponDiscount = 0;
