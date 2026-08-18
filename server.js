@@ -189,6 +189,8 @@ const orderSchema = new mongoose.Schema(
     pincode: String,
     discountApplied: Boolean,
     discountAmount: Number,
+    discountType: { type: String, default: "none" },
+    couponCode: { type: String, default: "" },
     status: { type: String, default: "Pending" },
   },
   { timestamps: true }
@@ -224,6 +226,195 @@ const abandonedCartSchema = new mongoose.Schema(
 const AbandonedCart =
   mongoose.models.AbandonedCart ||
   mongoose.model("AbandonedCart", abandonedCartSchema);
+
+// ============================================================
+// COUPON SYSTEM  (Amazon/Nykaa style: loss-proof + one number = one coupon)
+// ============================================================
+const couponSchema = new mongoose.Schema(
+  {
+    code: { type: String, unique: true, uppercase: true, trim: true },
+    type: { type: String, enum: ["percent", "flat"], default: "percent" },
+    value: { type: Number, default: 0 },        // percent (e.g. 10) OR flat rupees (e.g. 100)
+    minOrder: { type: Number, default: 0 },     // minimum subtotal required
+    maxDiscount: { type: Number, default: 0 },  // cap for % coupons (0 = no cap) -> protects margin
+    active: { type: Boolean, default: true },
+    firstOrderOnly: { type: Boolean, default: false },
+    expiresAt: { type: Date, default: null },
+    usedCount: { type: Number, default: 0 },
+    description: { type: String, default: "" },
+  },
+  { timestamps: true }
+);
+const Coupon = mongoose.models.Coupon || mongoose.model("Coupon", couponSchema);
+
+// One redemption row per (coupon, phone) -> enforces "one number = one coupon".
+const couponRedemptionSchema = new mongoose.Schema(
+  {
+    code: { type: String, uppercase: true },
+    phone: String,
+    orderId: String,
+    amount: Number,
+  },
+  { timestamps: true }
+);
+if (typeof couponRedemptionSchema.index === "function") {
+  couponRedemptionSchema.index({ code: 1, phone: 1 }, { unique: true });
+}
+const CouponRedemption =
+  mongoose.models.CouponRedemption ||
+  mongoose.model("CouponRedemption", couponRedemptionSchema);
+
+// Compute a coupon's discount against a subtotal, applying the margin cap.
+function computeCouponDiscount(coupon, subtotal) {
+  if (!coupon) return 0;
+  let d = 0;
+  if (coupon.type === "flat") {
+    d = Math.round(coupon.value || 0);
+  } else {
+    d = Math.round((subtotal * (coupon.value || 0)) / 100);
+    if (coupon.maxDiscount && coupon.maxDiscount > 0) d = Math.min(d, coupon.maxDiscount);
+  }
+  d = Math.min(d, subtotal); // never discount more than the cart is worth
+  return Math.max(0, d);
+}
+
+// Validate a coupon for a phone + cart. Returns { ok, discount, message, coupon }.
+// Does NOT redeem -- redemption happens atomically when the order is placed.
+async function evaluateCoupon(code, cleanPhone, subtotal, hasExistingOrder) {
+  const normalized = String(code || "").toUpperCase().trim();
+  if (!normalized) return { ok: false, message: "Enter a coupon code" };
+  const coupon = await Coupon.findOne({ code: normalized });
+  if (!coupon || !coupon.active) return { ok: false, message: "Invalid coupon code" };
+  if (coupon.expiresAt && coupon.expiresAt.getTime() < Date.now())
+    return { ok: false, message: "This coupon has expired" };
+  if (coupon.minOrder && subtotal < coupon.minOrder)
+    return { ok: false, message: "Minimum order of Rs." + coupon.minOrder + " required for this coupon" };
+  if (coupon.firstOrderOnly && hasExistingOrder)
+    return { ok: false, message: "This coupon is only valid on your first order" };
+  const already = await CouponRedemption.findOne({ code: normalized, phone: cleanPhone });
+  if (already) return { ok: false, message: "You have already used this coupon" };
+  const discount = computeCouponDiscount(coupon, subtotal);
+  if (discount <= 0) return { ok: false, message: "This coupon can't be applied to your cart" };
+  return { ok: true, discount: discount, code: normalized, coupon: coupon };
+}
+
+// Seed a few starter coupons the first time the server runs.
+async function seedCoupons() {
+  try {
+    const count = await Coupon.estimatedDocumentCount();
+    if (count > 0) return;
+    await Coupon.insertMany([
+      { code: "ZULI10", type: "percent", value: 10, minOrder: 0, maxDiscount: 150, active: true, description: "10% off (up to Rs.150)" },
+      { code: "FESTIVE20", type: "percent", value: 20, minOrder: 499, maxDiscount: 200, active: true, description: "20% off orders Rs.499+ (up to Rs.200)" },
+      { code: "FLAT100", type: "flat", value: 100, minOrder: 599, active: true, description: "Rs.100 off orders Rs.599+" },
+    ]);
+    console.log("Seeded starter coupons");
+  } catch (e) {
+    console.error("Coupon seed failed", e && e.message);
+  }
+}
+seedCoupons();
+
+// ---- Customer: validate/preview a coupon (no redemption) ----
+app.post("/coupon/validate", async (req, res) => {
+  try {
+    const { code, phone, items } = req.body || {};
+    const cleanPhone = String(phone || "").replace(/\D/g, "").slice(-10);
+    if (cleanPhone.length !== 10)
+      return res.json({ ok: false, message: "Please verify your phone number first" });
+    let subtotal = 0;
+    if (Array.isArray(items)) {
+      for (const raw of items) {
+        const trusted = PRICE_MAP.get(String(raw && raw.id));
+        const qty = Math.max(1, Math.min(50, parseInt(raw && raw.qty, 10) || 0));
+        if (trusted) subtotal += trusted.price * qty;
+      }
+    }
+    if (subtotal <= 0) return res.json({ ok: false, message: "Your cart is empty" });
+    const hasExistingOrder = !!(await Order.findOne({
+      phone: cleanPhone,
+      status: { $ne: "Cancelled" },
+    }).select("_id"));
+    const result = await evaluateCoupon(code, cleanPhone, subtotal, hasExistingOrder);
+    if (!result.ok) return res.json({ ok: false, message: result.message });
+    return res.json({
+      ok: true,
+      code: result.code,
+      discount: result.discount,
+      message: "Coupon applied - you saved Rs." + result.discount + "!",
+    });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ ok: false, message: "Could not check coupon, please try again" });
+  }
+});
+
+// ---- Admin: list / create-or-update / edit / delete coupons ----
+app.get("/coupons", requireAdmin, async (req, res) => {
+  try {
+    const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
+    res.json({ coupons: coupons });
+  } catch (e) {
+    res.status(500).json({ message: "Could not load coupons" });
+  }
+});
+
+app.post("/coupons", requireAdmin, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const code = String(b.code || "").toUpperCase().trim().replace(/\s+/g, "");
+    if (!code) return res.status(400).json({ message: "Coupon code is required" });
+    const doc = {
+      code: code,
+      type: b.type === "flat" ? "flat" : "percent",
+      value: Math.max(0, Number(b.value) || 0),
+      minOrder: Math.max(0, Number(b.minOrder) || 0),
+      maxDiscount: Math.max(0, Number(b.maxDiscount) || 0),
+      active: b.active !== false,
+      firstOrderOnly: !!b.firstOrderOnly,
+      expiresAt: b.expiresAt ? new Date(b.expiresAt) : null,
+      description: String(b.description || "").slice(0, 160),
+    };
+    const coupon = await Coupon.findOneAndUpdate({ code: code }, doc, {
+      upsert: true,
+      new: true,
+      setDefaultsOnInsert: true,
+    });
+    res.json({ success: true, coupon: coupon });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ message: "Could not save coupon" });
+  }
+});
+
+app.put("/coupons/:code", requireAdmin, async (req, res) => {
+  try {
+    const code = String(req.params.code || "").toUpperCase().trim();
+    const b = req.body || {};
+    const update = {};
+    ["type", "value", "minOrder", "maxDiscount", "active", "firstOrderOnly", "description"].forEach(
+      (k) => {
+        if (k in b) update[k] = b[k];
+      }
+    );
+    if ("expiresAt" in b) update.expiresAt = b.expiresAt ? new Date(b.expiresAt) : null;
+    const coupon = await Coupon.findOneAndUpdate({ code: code }, update, { new: true });
+    if (!coupon) return res.status(404).json({ message: "Coupon not found" });
+    res.json({ success: true, coupon: coupon });
+  } catch (e) {
+    res.status(500).json({ message: "Could not update coupon" });
+  }
+});
+
+app.delete("/coupons/:code", requireAdmin, async (req, res) => {
+  try {
+    const code = String(req.params.code || "").toUpperCase().trim();
+    await Coupon.deleteOne({ code: code });
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ message: "Could not delete coupon" });
+  }
+});
 
 // ============================================================
 // CHECK FIRST ORDER
@@ -295,21 +486,72 @@ app.post("/order", async (req, res) => {
 
     const deliveryCharge = subtotal < FREE_DELIVERY_MIN ? DELIVERY_FEE : 0;
 
-    // first-order discount, verified server-side
+    const finalOrderId =
+      "ZULI-" + Date.now() + "-" + Math.floor(100 + Math.random() * 900);
+
+    // Is this the customer's first (non-cancelled) order?
     const existingOrder = await Order.findOne({
       phone: cleanPhone,
       status: { $ne: "Cancelled" },
     }).select("_id");
 
-    let discount = 0;
+    // 1) First-order 10% discount, verified server-side.
+    let firstOrderDiscount = 0;
     if (!existingOrder) {
-      discount = Math.round((subtotal + deliveryCharge) * FIRST_ORDER_DISCOUNT);
+      firstOrderDiscount = Math.round(
+        (subtotal + deliveryCharge) * FIRST_ORDER_DISCOUNT
+      );
+    }
+
+    // 2) Coupon discount, verified server-side (one number = one coupon).
+    let couponDiscount = 0;
+    let appliedCoupon = null;
+    if (req.body && req.body.couponCode) {
+      const evalRes = await evaluateCoupon(
+        req.body.couponCode,
+        cleanPhone,
+        subtotal,
+        !!existingOrder
+      );
+      if (evalRes.ok) {
+        couponDiscount = evalRes.discount;
+        appliedCoupon = evalRes.coupon;
+      }
+    }
+
+    // Never stack: the customer gets the single BEST discount (protects margin).
+    let discount = Math.max(firstOrderDiscount, couponDiscount);
+    let discountType = "none";
+    if (discount > 0) {
+      discountType =
+        couponDiscount >= firstOrderDiscount && appliedCoupon
+          ? "coupon"
+          : "first_order";
+    }
+
+    // If the coupon wins, lock it to this phone BEFORE saving (un-cheatable).
+    if (discountType === "coupon" && appliedCoupon) {
+      try {
+        await CouponRedemption.create({
+          code: appliedCoupon.code,
+          phone: cleanPhone,
+          orderId: finalOrderId,
+          amount: couponDiscount,
+        });
+      } catch (e) {
+        if (e && e.code === 11000) {
+          // Raced with another order: fall back to the first-order discount.
+          couponDiscount = 0;
+          appliedCoupon = null;
+          discount = firstOrderDiscount;
+          discountType = firstOrderDiscount > 0 ? "first_order" : "none";
+        } else {
+          throw e;
+        }
+      }
     }
 
     const finalTotal = subtotal + deliveryCharge - discount;
-
-    const finalOrderId =
-      "ZULI-" + Date.now() + "-" + Math.floor(100 + Math.random() * 900);
 
     const newOrder = new Order({
       orderId: finalOrderId,
@@ -325,9 +567,32 @@ app.post("/order", async (req, res) => {
       pincode: pincode ? String(pincode).slice(0, 12) : "",
       discountApplied: discount > 0,
       discountAmount: discount,
+      discountType: discountType,
+      couponCode:
+        discountType === "coupon" && appliedCoupon ? appliedCoupon.code : "",
     });
 
-    await newOrder.save();
+    try {
+      await newOrder.save();
+    } catch (saveErr) {
+      // Roll back a coupon lock if the order failed to save.
+      if (discountType === "coupon" && appliedCoupon) {
+        CouponRedemption.deleteOne({
+          code: appliedCoupon.code,
+          phone: cleanPhone,
+          orderId: finalOrderId,
+        }).catch(() => {});
+      }
+      throw saveErr;
+    }
+
+    // Count a successful coupon redemption.
+    if (discountType === "coupon" && appliedCoupon) {
+      Coupon.updateOne(
+        { _id: appliedCoupon._id },
+        { $inc: { usedCount: 1 } }
+      ).catch(() => {});
+    }
 
     res.json({
       success: true,
@@ -337,6 +602,9 @@ app.post("/order", async (req, res) => {
       discount: discount,
       finalTotal: finalTotal,
       discountApplied: discount > 0,
+      discountType: discountType,
+      couponCode:
+        discountType === "coupon" && appliedCoupon ? appliedCoupon.code : "",
     });
 
     // Fire-and-forget: instant "order confirmed" buzz + stop cart reminders.
