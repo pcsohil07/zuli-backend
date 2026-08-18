@@ -115,12 +115,12 @@ setTimeout(async () => {
     city: "Jaipur", pincode: "302001",
   });
   const realLine = 359 * 2; // 718
-  // first order: delivery 0 (>=499), 10% discount => 718 - 72 = 646
-  const expectedDiscount = Math.round(718 * 0.10);
-  const expectedTotal = 718 - expectedDiscount;
+  // No auto discount anymore: no coupon sent => discount 0, total = 718 (delivery 0 >=499)
+  const expectedDiscount = 0;
+  const expectedTotal = 718;
   check("order accepted -> 200", r.status === 200, "got " + r.status + " " + JSON.stringify(r.body));
   check("subtotal recomputed to \u20b9718 (ignored client \u20b92)", r.body.subtotal === realLine, "got " + r.body.subtotal);
-  check("first-order discount applied", r.body.discount === expectedDiscount, "got " + r.body.discount);
+  check("no auto discount without a coupon", r.body.discount === expectedDiscount, "got " + r.body.discount);
   check("final total server-computed = \u20b9" + expectedTotal, r.body.finalTotal === expectedTotal, "got " + r.body.finalTotal);
 
   console.log("\n=== DELIVERY FEE (subtotal < \u20b9499) ===");
@@ -129,9 +129,9 @@ setTimeout(async () => {
     customerName: "Second User", phone: "9000000001", address: "456 Another Road, Area",
     city: "Jaipur", pincode: "302001",
   });
-  // 359 < 499 => delivery 50; first order => discount round((359+50)*.1)=41; total=359+50-41=368
+  // 359 < 499 => delivery 50; no coupon => no discount; total = 359 + 50 = 409
   check("delivery \u20b950 added under \u20b9499", r.body.deliveryCharge === 50, "got " + r.body.deliveryCharge);
-  check("total = \u20b9368", r.body.finalTotal === 368, "got " + r.body.finalTotal);
+  check("total = \u20b9409 (no auto discount)", r.body.finalTotal === 409, "got " + r.body.finalTotal);
 
   console.log("\n=== UNKNOWN PRODUCT ===");
   r = await call("POST", "/order", {

@@ -304,7 +304,7 @@ async function seedCoupons() {
     const count = await Coupon.estimatedDocumentCount();
     if (count > 0) return;
     await Coupon.insertMany([
-      { code: "ZULI10", type: "percent", value: 10, minOrder: 0, maxDiscount: 150, active: true, description: "10% off (up to Rs.150)" },
+      { code: "ZULI10", type: "percent", value: 10, minOrder: 0, maxDiscount: 150, active: true, firstOrderOnly: true, description: "10% off your first order (up to Rs.150)" },
       { code: "FESTIVE20", type: "percent", value: 20, minOrder: 499, maxDiscount: 200, active: true, description: "20% off orders Rs.499+ (up to Rs.200)" },
       { code: "FLAT100", type: "flat", value: 100, minOrder: 599, active: true, description: "Rs.100 off orders Rs.599+" },
     ]);
@@ -495,6 +495,7 @@ app.post("/order", async (req, res) => {
       status: { $ne: "Cancelled" },
     }).select("_id");
 
+<<<<<<< HEAD
     // 1) First-order 10% discount, verified server-side.
     let firstOrderDiscount = 0;
     if (!existingOrder) {
@@ -502,6 +503,11 @@ app.post("/order", async (req, res) => {
         (subtotal + deliveryCharge) * FIRST_ORDER_DISCOUNT
       );
     }
+=======
+    // First-order 10% is delivered via the ZULI10 coupon (firstOrderOnly),
+    // NOT auto-applied. The customer must enter a valid coupon to get a discount.
+    let firstOrderDiscount = 0;
+>>>>>>> b1b0637 (Make first order discount coupon based)
 
     // 2) Coupon discount, verified server-side (one number = one coupon).
     let couponDiscount = 0;
