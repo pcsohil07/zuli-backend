@@ -197,6 +197,7 @@ const orderSchema = new mongoose.Schema(
 );
 
 const Order = mongoose.models.Order || mongoose.model("Order", orderSchema);
+app.use(require("./delivery-api")(mongoose, Order));
 
 // ---- Push subscription model (one row per installed device) ----
 const pushSubSchema = new mongoose.Schema(
