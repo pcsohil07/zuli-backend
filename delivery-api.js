@@ -28,6 +28,7 @@ module.exports = function (mongoose, Order) {
       status: { type: String, default: "new" }, // new|packed|out|delivered|cancelled
       riderId: String, riderName: String,
       timeline: Object, deliveredAt: Number,
+      otp: String, rating: Number, feedback: String, ratedAt: Number,
       source: { type: String, default: "manual" }, // manual | website
       createdAt: Number, updatedAt: Number,
     },
@@ -66,6 +67,22 @@ module.exports = function (mongoose, Order) {
     const pin = req.body && req.body.pin != null ? String(req.body.pin) : "";
     if (!OWNER_PIN) return res.json({ ok: true, note: "no owner password set" });
     return res.json({ ok: pin === String(OWNER_PIN) });
+  });
+
+  // --- customer feedback (from the WhatsApp rating link) ---
+  router.post("/delivery/feedback", async function (req, res) {
+    try {
+      const b = req.body || {};
+      const id = b.id != null ? String(b.id) : "";
+      if (!id) return res.status(400).json({ message: "id required" });
+      const rating = Math.max(1, Math.min(5, parseInt(b.rating, 10) || 0));
+      if (!rating) return res.status(400).json({ message: "rating required" });
+      await DeliveryOrder.updateOne(
+        { id },
+        { $set: { rating: rating, feedback: String(b.feedback || "").slice(0, 500), ratedAt: Date.now() } }
+      );
+      res.json({ ok: true });
+    } catch (e) { console.error(e); res.status(500).json({ message: "error" }); }
   });
 
   // --- auto-import new WEBSITE orders onto the delivery board (on read) ---
