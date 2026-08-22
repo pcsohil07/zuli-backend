@@ -45,6 +45,7 @@ module.exports = function (mongoose, Order) {
 
   // --- CORS + optional shared-key auth for /delivery/* ---
   const KEY = process.env.DELIVERY_KEY || "";
+  const OWNER_PIN = process.env.DELIVERY_OWNER_PIN || process.env.ADMIN_PASSWORD || "";
   router.use("/delivery", function (req, res, next) {
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, x-delivery-key");
@@ -53,6 +54,18 @@ module.exports = function (mongoose, Order) {
     if (KEY && req.get("x-delivery-key") !== KEY)
       return res.status(401).json({ message: "Unauthorized" });
     next();
+  });
+
+  // --- owner auth (verified on the server; works across ALL devices) ---
+  // The owner password is your DELIVERY_OWNER_PIN, or ADMIN_PASSWORD if that
+  // is not set. If neither is set, the dashboard is open (not recommended).
+  router.get("/delivery/meta", function (req, res) {
+    res.json({ ownerAuthRequired: !!OWNER_PIN });
+  });
+  router.post("/delivery/login", function (req, res) {
+    const pin = req.body && req.body.pin != null ? String(req.body.pin) : "";
+    if (!OWNER_PIN) return res.json({ ok: true, note: "no owner password set" });
+    return res.json({ ok: pin === String(OWNER_PIN) });
   });
 
   // --- auto-import new WEBSITE orders onto the delivery board (on read) ---
