@@ -497,13 +497,9 @@ app.post("/order", async (req, res) => {
     }).select("_id");
 
 
-    // 1) First-order 10% discount, verified server-side.
+    // 1) No automatic first-order discount anymore.
+    //    All discounts must come from a coupon code (e.g. ZULI10 = first-order 10%).
     let firstOrderDiscount = 0;
-    if (!existingOrder) {
-      firstOrderDiscount = Math.round(
-        (subtotal + deliveryCharge) * FIRST_ORDER_DISCOUNT
-      );
-    }
 
 
 
