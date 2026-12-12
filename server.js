@@ -823,43 +823,51 @@ app.delete("/order/:id", requireAdmin, async (req, res) => {
   }
 });
 
-async function sendPushBatch(Model, subs, payload) {
+async function sendPushBatch(Model, subs, payload, opts) {
   if (!PUSH_ENABLED || !subs || !subs.length) {
-    return { total: subs ? subs.length : 0, sent: 0, removed: 0, failed: 0 };
+    return { total: subs ? subs.length : 0, sent: 0, removed: 0, failed: 0, statuses: [] };
   }
   const vapid = {
     publicKey: VAPID_PUBLIC_KEY,
     privateKey: VAPID_PRIVATE_KEY,
     subject: VAPID_SUBJECT,
   };
+  const sendOpts = { vapid };
+  if (opts && opts.urgency) sendOpts.urgency = opts.urgency;
   const body = typeof payload === "string" ? payload : JSON.stringify(payload);
   const dead = [];
+  const statuses = [];
   let sent = 0,
     removed = 0,
     failed = 0;
   await Promise.all(
     subs.map((s) =>
       webpush
-        .sendNotification({ endpoint: s.endpoint, keys: s.keys }, body, { vapid })
+        .sendNotification({ endpoint: s.endpoint, keys: s.keys }, body, sendOpts)
         .then((r) => {
+          statuses.push(r.statusCode || 0);
           if (r.gone) {
             dead.push(s.endpoint);
             removed++;
+            console.warn("push gone (" + r.statusCode + ")");
           } else if (r.statusCode >= 200 && r.statusCode < 300) {
             sent++;
           } else {
             failed++;
+            console.warn("push status " + r.statusCode + ":", String(r.body || "").slice(0, 140));
           }
         })
-        .catch(() => {
+        .catch((err) => {
           failed++;
+          statuses.push("err");
+          console.warn("push error:", err && err.message);
         })
     )
   );
   if (dead.length && typeof Model.deleteMany === "function") {
     await Model.deleteMany({ endpoint: { $in: dead } }).catch(() => {});
   }
-  return { total: subs.length, sent, removed, failed };
+  return { total: subs.length, sent, removed, failed, statuses };
 }
 
 // Send a push to every device tied to one phone number. Safe no-op if push
@@ -869,14 +877,14 @@ async function notifyPhone(phone, payload) {
   const clean = String(phone).replace(/\D/g, "").slice(-10);
   if (!clean) return { sent: 0 };
   const subs = await PushSub.find({ phone: clean });
-  return sendPushBatch(PushSub, subs, payload);
+  return sendPushBatch(PushSub, subs, payload, { urgency: "high" });
 }
 
 // Notify every subscribed admin device when a new order arrives.
 async function notifyAdmins(payload) {
-  if (!PUSH_ENABLED) return { sent: 0 };
+  if (!PUSH_ENABLED) return { total: 0, sent: 0, removed: 0, failed: 0, statuses: [] };
   const subs = await AdminPushSub.find();
-  return sendPushBatch(AdminPushSub, subs, payload);
+  return sendPushBatch(AdminPushSub, subs, payload, { urgency: "high" });
 }
 
 // Friendly auto-messages sent to the customer when you change order status.
@@ -1031,6 +1039,32 @@ app.post("/admin/push/unsubscribe", requireAdmin, async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ message: "Admin unsubscribe failed" });
+  }
+});
+
+app.get("/admin/push/status", requireAdmin, async (req, res) => {
+  try {
+    const count = await AdminPushSub.countDocuments();
+    res.json({ pushEnabled: PUSH_ENABLED, adminDevices: count });
+  } catch (err) {
+    res.status(500).json({ pushEnabled: PUSH_ENABLED, adminDevices: 0 });
+  }
+});
+
+app.post("/admin/push/test", requireAdmin, async (req, res) => {
+  if (!PUSH_ENABLED) {
+    return res.status(503).json({ message: "Push not configured on server" });
+  }
+  try {
+    const stats = await notifyAdmins({
+      title: "\ud83d\udd14 ZULI Test Alert",
+      body: "Closed-app order notifications are active on this device!",
+      tag: "admin-test-" + Date.now(),
+      url: "./#orders",
+    });
+    res.json(Object.assign({ success: true }, stats));
+  } catch (err) {
+    res.status(500).json({ message: "Test alert failed" });
   }
 });
 
