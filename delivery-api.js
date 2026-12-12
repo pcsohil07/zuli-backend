@@ -167,6 +167,36 @@ module.exports = function (mongoose, Order) {
   };
   async function importWebsiteOrders() {
     if (!Order) return;
+    const allOrders = await Order.find({}).select("orderId status").lean();
+    const liveIds = new Set();
+    const cancelledIds = [];
+    for (const o of allOrders) {
+      if (!o || !o.orderId) continue;
+      liveIds.add(String(o.orderId));
+      if (/^cancell?ed$/i.test(String(o.status || "").trim())) {
+        cancelledIds.push("web_" + o.orderId);
+      }
+    }
+
+    // Prune website orders that were already deleted from Admin (before sync existed)
+    const existingBoard = await DeliveryOrder.find({ source: "website" }).lean();
+    const orphanIds = [];
+    for (const d of existingBoard) {
+      const ordNo = d && (d.orderNo || (d.id && d.id.indexOf("web_") === 0 ? d.id.slice(4) : ""));
+      if (d && d.id && (!ordNo || !liveIds.has(String(ordNo)))) {
+        orphanIds.push(d.id);
+      }
+    }
+    if (orphanIds.length && typeof DeliveryOrder.deleteMany === "function") {
+      await DeliveryOrder.deleteMany({ id: { $in: orphanIds } });
+    }
+    if (cancelledIds.length && typeof DeliveryOrder.updateMany === "function") {
+      await DeliveryOrder.updateMany(
+        { id: { $in: cancelledIds }, status: { $ne: "cancelled" } },
+        { $set: { status: "cancelled", updatedAt: Date.now() } }
+      );
+    }
+
     const recent = await Order.find({}).sort({ createdAt: -1 }).limit(200).lean();
     for (const o of recent) {
       if (!o || !o.orderId || /^cancell?ed$/i.test(String(o.status || "").trim())) continue;
