@@ -26,26 +26,67 @@ function makeQuery(resultFn) {
   const q = {
     select() { return q; },
     sort() { return q; },
+    limit() { return q; },
+    lean() { return q; },
     then(res, rej) { return Promise.resolve(resultFn()).then(res, rej); },
   };
   return q;
 }
-function model() {
-  function Order(doc) { Object.assign(this, doc); }
-  Order.prototype.save = function () {
-    if (store.find((o) => o.orderId === this.orderId)) {
+function model(name) {
+  const rows = name === "Order" ? store : [];
+  function Doc(doc) {
+    Object.assign(this, doc);
+    if (!this._id) this._id = ("000000000000000000000000" + (rows.length + 1).toString(16)).slice(-24);
+  }
+  Doc.prototype.save = function () {
+    if (name === "Order" && rows.find((o) => o.orderId === this.orderId)) {
       const e = new Error("dup"); e.code = 11000; return Promise.reject(e);
     }
-    store.push(this); return Promise.resolve(this);
+    rows.push(this); return Promise.resolve(this);
   };
-  Order.findOne = (query) => makeQuery(() => store.find((o) => matches(o, query)) || null);
-  Order.find = (query) => makeQuery(() => store.filter((o) => matches(o, query || {})));
-  Order.findByIdAndDelete = () => Promise.resolve();
-  Order.findByIdAndUpdate = () => Promise.resolve();
-  return Order;
+  Doc.estimatedDocumentCount = () => Promise.resolve(rows.length);
+  Doc.countDocuments = (q) => Promise.resolve(rows.filter((o) => matches(o, q || {})).length);
+  Doc.insertMany = (arr) => { arr.forEach((d) => rows.push(new Doc(d))); return Promise.resolve(arr); };
+  Doc.create = (d) => { const m = new Doc(d); rows.push(m); return Promise.resolve(m); };
+  Doc.findOne = (query) => makeQuery(() => rows.find((o) => matches(o, query)) || null);
+  Doc.find = (query) => makeQuery(() => rows.filter((o) => matches(o, query || {})));
+  Doc.findByIdAndDelete = (id) => {
+    const i = rows.findIndex((o) => String(o._id) === String(id));
+    return Promise.resolve(i >= 0 ? rows.splice(i, 1)[0] : null);
+  };
+  Doc.findOneAndDelete = (query) => {
+    const i = rows.findIndex((o) => matches(o, query));
+    return Promise.resolve(i >= 0 ? rows.splice(i, 1)[0] : null);
+  };
+  Doc.findByIdAndUpdate = (id, upd) => {
+    const doc = rows.find((o) => String(o._id) === String(id));
+    if (!doc) return Promise.resolve(null);
+    const snap = Object.assign({}, doc);
+    Object.assign(doc, upd.$set || upd);
+    return Promise.resolve(snap);
+  };
+  Doc.findOneAndUpdate = (query, upd, opts) => {
+    let doc = rows.find((o) => matches(o, query));
+    const patch = upd.$set || upd;
+    if (!doc && opts && opts.upsert) { doc = new Doc(Object.assign({}, query, patch)); rows.push(doc); return Promise.resolve(doc); }
+    if (!doc) return Promise.resolve(null);
+    Object.assign(doc, patch);
+    return Promise.resolve(doc);
+  };
+  Doc.updateOne = () => Promise.resolve({ acknowledged: true });
+  Doc.updateMany = () => Promise.resolve({ acknowledged: true });
+  Doc.deleteOne = () => Promise.resolve({ deletedCount: 0 });
+  Doc.deleteMany = () => Promise.resolve({ acknowledged: true });
+  return Doc;
 }
 function Schema() {}
-const mongooseFake = { connect: () => Promise.resolve(), models: {}, model, Schema };
+const mongooseFake = {
+  connect: () => Promise.resolve(),
+  connection: { readyState: 1 },
+  models: {},
+  model: (name) => (mongooseFake.models[name] = model(name)),
+  Schema,
+};
 
 const origLoad = Module._load;
 Module._load = function (request) {
@@ -140,6 +181,10 @@ setTimeout(async () => {
     city: "X", pincode: "302001",
   });
   check("unknown product id -> 400", r.status === 400, "got " + r.status);
+
+  console.log("\n=== HEALTH CHECK ===");
+  r = await call("GET", "/health");
+  check("GET /health -> 200 & ok:true", r.status === 200 && r.body && r.body.ok === true && r.body.products > 0, "got " + r.status);
 
   console.log("\n=== RESULT: " + pass + " passed, " + fail + " failed ===");
   process.exit(fail ? 1 : 0);

@@ -8,6 +8,14 @@ const path = require("path");
 const webpush = require("./webpush");
 
 const app = express();
+app.disable("x-powered-by");
+
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
 
 // ============================================================
 // CONFIG
@@ -52,20 +60,22 @@ mongoose
 
 // ============================================================
 // CORS — restrict to your storefront when ALLOWED_ORIGINS is set
+// (Skip /delivery/* here so the delivery router manages its own CORS + x-delivery-key.)
 // ============================================================
-if (ALLOWED_ORIGINS.length) {
-  app.use(
-    cors({
+const storefrontCors = ALLOWED_ORIGINS.length
+  ? cors({
       origin: function (origin, cb) {
         // allow same-origin / curl / server-to-server (no Origin header)
         if (!origin || ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
         return cb(new Error("Not allowed by CORS"));
       },
     })
-  );
-} else {
-  app.use(cors());
-}
+  : cors();
+
+app.use((req, res, next) => {
+  if (req.path && req.path.startsWith("/delivery")) return next();
+  return storefrontCors(req, res, next);
+});
 app.use(express.json({ limit: "200kb" }));
 
 // ============================================================
@@ -124,23 +134,63 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-// crude in-memory brute-force guard for the admin login
-const loginAttempts = new Map(); // ip -> { count, first }
-function loginLimiter(req, res, next) {
-  const ip = req.ip || "unknown";
-  const now = Date.now();
-  const rec = loginAttempts.get(ip) || { count: 0, first: now };
-  if (now - rec.first > 15 * 60 * 1000) {
-    rec.count = 0;
-    rec.first = now;
-  }
-  if (rec.count >= 10) {
-    return res.status(429).json({ message: "Too many attempts. Try again later." });
-  }
-  rec.count++;
-  loginAttempts.set(ip, rec);
-  next();
+function safeTimingEqual(aStr, bStr) {
+  const a = Buffer.from(String(aStr || ""));
+  const b = Buffer.from(String(bStr || ""));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+
+// Reusable in-memory sliding-window rate limiter with bounded pruning.
+function createRateLimiter(opts) {
+  const windowMs = (opts && opts.windowMs) || 15 * 60 * 1000;
+  const max = (opts && opts.max) || 30;
+  const message = (opts && opts.message) || "Too many requests. Try again later.";
+  const buckets = new Map();
+  let ops = 0;
+
+  return function rateLimiter(req, res, next) {
+    const ip = req.ip || "unknown";
+    const now = Date.now();
+    ops++;
+    if (ops % 200 === 0 || buckets.size > 2000) {
+      for (const [k, v] of buckets.entries()) {
+        if (now - v.first > windowMs) buckets.delete(k);
+      }
+    }
+    const rec = buckets.get(ip) || { count: 0, first: now };
+    if (now - rec.first > windowMs) {
+      rec.count = 0;
+      rec.first = now;
+    }
+    if (rec.count >= max) {
+      return res.status(429).json({ ok: false, success: false, message: message });
+    }
+    rec.count++;
+    buckets.set(ip, rec);
+    next();
+  };
+}
+
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: "Too many attempts. Try again later.",
+});
+const orderLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 12,
+  message: "Too many orders placed from this network. Please wait a few minutes.",
+});
+const couponLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 30,
+  message: "Too many coupon checks. Try again shortly.",
+});
+const lookupLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 40,
+  message: "Too many lookup requests. Please wait a moment.",
+});
 
 app.set("trust proxy", 1); // Render sits behind a proxy; needed for req.ip
 
@@ -152,10 +202,7 @@ app.post("/admin/login", loginLimiter, (req, res) => {
   if (typeof password !== "string" || password.length === 0) {
     return res.status(400).json({ message: "Password required" });
   }
-  const a = Buffer.from(password);
-  const b = Buffer.from(ADMIN_PASSWORD);
-  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
-  if (!ok) {
+  if (!safeTimingEqual(password, ADMIN_PASSWORD)) {
     return res.status(401).json({ message: "Incorrect password \u274c" });
   }
   const token = signToken({
@@ -210,6 +257,19 @@ const pushSubSchema = new mongoose.Schema(
   { timestamps: true }
 );
 const PushSub = mongoose.models.PushSub || mongoose.model("PushSub", pushSubSchema);
+
+// ---- Admin Push subscription model (order alerts even when app is closed) ----
+const adminPushSubSchema = new mongoose.Schema(
+  {
+    endpoint: { type: String, unique: true },
+    keys: { p256dh: String, auth: String },
+    device: String,
+    ua: String,
+  },
+  { timestamps: true }
+);
+const AdminPushSub =
+  mongoose.models.AdminPushSub || mongoose.model("AdminPushSub", adminPushSubSchema);
 
 // Tracks in-progress carts so we can send a gentle "you left items" reminder.
 const abandonedCartSchema = new mongoose.Schema(
@@ -317,7 +377,7 @@ async function seedCoupons() {
 seedCoupons();
 
 // ---- Customer: validate/preview a coupon (no redemption) ----
-app.post("/coupon/validate", async (req, res) => {
+app.post("/coupon/validate", couponLimiter, async (req, res) => {
   try {
     const { code, phone, items } = req.body || {};
     const cleanPhone = String(phone || "").replace(/\D/g, "").slice(-10);
@@ -365,15 +425,29 @@ app.post("/coupons", requireAdmin, async (req, res) => {
     const b = req.body || {};
     const code = String(b.code || "").toUpperCase().trim().replace(/\s+/g, "");
     if (!code) return res.status(400).json({ message: "Coupon code is required" });
+    const type = b.type === "flat" ? "flat" : "percent";
+    const value = Math.max(0, Number(b.value) || 0);
+    if (value <= 0) return res.status(400).json({ message: "Coupon value must be greater than 0" });
+    if (type === "percent" && value > 90) {
+      return res.status(400).json({ message: "Percent discount cannot exceed 90%" });
+    }
+    let expiresAt = null;
+    if (b.expiresAt) {
+      const parsedExp = new Date(b.expiresAt);
+      if (isNaN(parsedExp.getTime())) {
+        return res.status(400).json({ message: "Invalid expiry date" });
+      }
+      expiresAt = parsedExp;
+    }
     const doc = {
       code: code,
-      type: b.type === "flat" ? "flat" : "percent",
-      value: Math.max(0, Number(b.value) || 0),
+      type: type,
+      value: value,
       minOrder: Math.max(0, Number(b.minOrder) || 0),
       maxDiscount: Math.max(0, Number(b.maxDiscount) || 0),
       active: b.active !== false,
       firstOrderOnly: !!b.firstOrderOnly,
-      expiresAt: b.expiresAt ? new Date(b.expiresAt) : null,
+      expiresAt: expiresAt,
       description: String(b.description || "").slice(0, 160),
     };
     const coupon = await Coupon.findOneAndUpdate({ code: code }, doc, {
@@ -437,7 +511,7 @@ app.get("/check-first-order/:phone", async (req, res) => {
 // CREATE ORDER  — totals are recomputed server-side from the
 // trusted catalog. Client-sent prices/totals are ignored.
 // ============================================================
-app.post("/order", async (req, res) => {
+app.post("/order", orderLimiter, async (req, res) => {
   try {
     const {
       items,
@@ -607,13 +681,19 @@ app.post("/order", async (req, res) => {
         discountType === "coupon" && appliedCoupon ? appliedCoupon.code : "",
     });
 
-    // Fire-and-forget: instant "order confirmed" buzz + stop cart reminders.
+    // Fire-and-forget: instant "order confirmed" buzz + admin alert + stop cart reminders.
     try {
       notifyPhone(cleanPhone, {
         title: "Order Confirmed \ud83c\udf89",
         body: "Thank you! We received your ZULI order " + finalOrderId + ". We'll ping you when it ships \ud83d\udc9b",
         url: "/track.html",
         icon: "/icons/icon-192.png",
+      }).catch(() => {});
+      notifyAdmins({
+        title: "\ud83d\udecd New order \u00b7 \u20b9" + Math.round(finalTotal),
+        body: String(customerName).slice(0, 60) + (city ? " \u00b7 " + String(city).slice(0, 40) : "") + " (" + safeItems.length + " item" + (safeItems.length === 1 ? "" : "s") + ")",
+        tag: "order-" + finalOrderId,
+        url: "./#orders/" + encodeURIComponent(String(newOrder._id || finalOrderId)),
       }).catch(() => {});
       AbandonedCart.updateMany({ phone: cleanPhone }, { ordered: true }).catch(() => {});
     } catch (e) {}
@@ -630,7 +710,7 @@ app.post("/order", async (req, res) => {
 // CUSTOMER: orders by phone + track
 // (kept public so the storefront keeps working; see CHANGES notes)
 // ============================================================
-app.get("/orders-by-phone/:phone", async (req, res) => {
+app.get("/orders-by-phone/:phone", lookupLimiter, async (req, res) => {
   try {
     const cleanPhone = req.params.phone.replace(/\D/g, "").slice(-10);
     const orders = await Order.find({ phone: cleanPhone }).sort({ createdAt: -1 });
@@ -640,7 +720,7 @@ app.get("/orders-by-phone/:phone", async (req, res) => {
   }
 });
 
-app.get("/track/:id", async (req, res) => {
+app.get("/track/:id", lookupLimiter, async (req, res) => {
   try {
     const order = await Order.findOne({ orderId: req.params.id });
     if (!order) {
@@ -667,7 +747,7 @@ app.get("/track/:id", async (req, res) => {
   }
 });
 
-app.get("/order", async (req, res) => {
+app.get("/order", lookupLimiter, async (req, res) => {
   const { phone, orderId } = req.query;
   try {
     if (!phone || !orderId) return res.json([]);
@@ -695,14 +775,92 @@ app.get("/orders", requireAdmin, async (req, res) => {
   }
 });
 
+const VALID_ORDER_STATUSES = [
+  "Pending",
+  "Shipped",
+  "Out for Delivery",
+  "Delivered",
+  "Cancelled",
+];
+const DELIVERY_STATUS_MAP = {
+  Pending: "new",
+  Shipped: "packed",
+  "Out for Delivery": "out",
+  Delivered: "delivered",
+  Cancelled: "cancelled",
+};
+
+function isHexObjectId(id) {
+  return /^[a-f0-9]{24}$/i.test(String(id || ""));
+}
+
+function syncDeliveryStatus(orderId, status) {
+  const DeliveryOrder = mongoose.models && mongoose.models.DeliveryOrder;
+  const dStatus = DELIVERY_STATUS_MAP[status];
+  if (!DeliveryOrder || !orderId || !dStatus) return;
+  const patch = { status: dStatus, updatedAt: Date.now() };
+  if (dStatus === "delivered") patch.deliveredAt = Date.now();
+  DeliveryOrder.updateOne({ id: "web_" + orderId }, { $set: patch }).catch(() => {});
+}
+
 app.delete("/order/:id", requireAdmin, async (req, res) => {
   try {
-    await Order.findByIdAndDelete(req.params.id);
+    const rawId = String(req.params.id || "").trim();
+    let deleted = isHexObjectId(rawId) ? await Order.findByIdAndDelete(rawId) : null;
+    if (!deleted && typeof Order.findOneAndDelete === "function") {
+      deleted = await Order.findOneAndDelete({ orderId: rawId });
+    }
+    if (!deleted) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+    const DeliveryOrder = mongoose.models && mongoose.models.DeliveryOrder;
+    if (DeliveryOrder && deleted.orderId) {
+      DeliveryOrder.deleteOne({ id: "web_" + deleted.orderId }).catch(() => {});
+    }
     res.json({ message: "Order deleted \u2705" });
   } catch (error) {
     res.status(500).json({ message: "Delete error" });
   }
 });
+
+async function sendPushBatch(Model, subs, payload) {
+  if (!PUSH_ENABLED || !subs || !subs.length) {
+    return { total: subs ? subs.length : 0, sent: 0, removed: 0, failed: 0 };
+  }
+  const vapid = {
+    publicKey: VAPID_PUBLIC_KEY,
+    privateKey: VAPID_PRIVATE_KEY,
+    subject: VAPID_SUBJECT,
+  };
+  const body = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const dead = [];
+  let sent = 0,
+    removed = 0,
+    failed = 0;
+  await Promise.all(
+    subs.map((s) =>
+      webpush
+        .sendNotification({ endpoint: s.endpoint, keys: s.keys }, body, { vapid })
+        .then((r) => {
+          if (r.gone) {
+            dead.push(s.endpoint);
+            removed++;
+          } else if (r.statusCode >= 200 && r.statusCode < 300) {
+            sent++;
+          } else {
+            failed++;
+          }
+        })
+        .catch(() => {
+          failed++;
+        })
+    )
+  );
+  if (dead.length && typeof Model.deleteMany === "function") {
+    await Model.deleteMany({ endpoint: { $in: dead } }).catch(() => {});
+  }
+  return { total: subs.length, sent, removed, failed };
+}
 
 // Send a push to every device tied to one phone number. Safe no-op if push
 // is disabled, the phone is empty, or that customer never enabled alerts.
@@ -711,28 +869,14 @@ async function notifyPhone(phone, payload) {
   const clean = String(phone).replace(/\D/g, "").slice(-10);
   if (!clean) return { sent: 0 };
   const subs = await PushSub.find({ phone: clean });
-  if (!subs.length) return { sent: 0 };
-  const vapid = {
-    publicKey: VAPID_PUBLIC_KEY,
-    privateKey: VAPID_PRIVATE_KEY,
-    subject: VAPID_SUBJECT,
-  };
-  const body = JSON.stringify(payload);
-  const dead = [];
-  let sent = 0;
-  await Promise.all(
-    subs.map((s) =>
-      webpush
-        .sendNotification({ endpoint: s.endpoint, keys: s.keys }, body, { vapid })
-        .then((r) => {
-          if (r.gone) dead.push(s.endpoint);
-          else if (r.statusCode >= 200 && r.statusCode < 300) sent++;
-        })
-        .catch(() => {})
-    )
-  );
-  if (dead.length) await PushSub.deleteMany({ endpoint: { $in: dead } });
-  return { sent };
+  return sendPushBatch(PushSub, subs, payload);
+}
+
+// Notify every subscribed admin device when a new order arrives.
+async function notifyAdmins(payload) {
+  if (!PUSH_ENABLED) return { sent: 0 };
+  const subs = await AdminPushSub.find();
+  return sendPushBatch(AdminPushSub, subs, payload);
 }
 
 // Friendly auto-messages sent to the customer when you change order status.
@@ -757,15 +901,28 @@ const ORDER_STATUS_MESSAGES = {
 
 app.put("/order/:id", requireAdmin, async (req, res) => {
   try {
+    const rawId = String(req.params.id || "").trim();
     const { status } = req.body || {};
     const newStatus = status || "Pending";
+    if (VALID_ORDER_STATUSES.indexOf(newStatus) < 0) {
+      return res.status(400).json({ message: "Invalid order status" });
+    }
     // findByIdAndUpdate returns the PRE-update doc, so order.status is the old one.
-    const order = await Order.findByIdAndUpdate(req.params.id, { status: newStatus });
+    let order = isHexObjectId(rawId)
+      ? await Order.findByIdAndUpdate(rawId, { status: newStatus })
+      : null;
+    if (!order && typeof Order.findOneAndUpdate === "function") {
+      order = await Order.findOneAndUpdate({ orderId: rawId }, { status: newStatus });
+    }
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+    syncDeliveryStatus(order.orderId, newStatus);
     res.json({ message: "Status updated \u2705" });
 
     // Fire-and-forget: auto-notify the customer on key status changes.
     try {
-      if (order && order.phone && order.status !== newStatus) {
+      if (order.phone && order.status !== newStatus) {
         const msg = ORDER_STATUS_MESSAGES[newStatus];
         if (msg) {
           notifyPhone(order.phone, {
@@ -840,6 +997,43 @@ app.get("/push/count", requireAdmin, async (req, res) => {
   }
 });
 
+// ADMIN: save or remove a device subscription for closed-app new-order alerts.
+app.post("/admin/push/subscribe", requireAdmin, async (req, res) => {
+  try {
+    const { subscription, device } = req.body || {};
+    if (!subscription || !subscription.endpoint || !subscription.keys) {
+      return res.status(400).json({ message: "Invalid subscription" });
+    }
+    await AdminPushSub.findOneAndUpdate(
+      { endpoint: subscription.endpoint },
+      {
+        endpoint: subscription.endpoint,
+        keys: {
+          p256dh: subscription.keys.p256dh,
+          auth: subscription.keys.auth,
+        },
+        device: String(device || "").slice(0, 120),
+        ua: String(req.headers["user-agent"] || "").slice(0, 200),
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    res.json({ success: true });
+  } catch (err) {
+    console.error("admin push subscribe error:", err && err.message);
+    res.status(500).json({ message: "Admin subscribe failed" });
+  }
+});
+
+app.post("/admin/push/unsubscribe", requireAdmin, async (req, res) => {
+  try {
+    const { endpoint } = req.body || {};
+    if (endpoint) await AdminPushSub.deleteOne({ endpoint });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ message: "Admin unsubscribe failed" });
+  }
+});
+
 // ADMIN: broadcast a notification to every subscribed device.
 app.post("/push/send", requireAdmin, async (req, res) => {
   if (!PUSH_ENABLED) {
@@ -850,43 +1044,21 @@ app.post("/push/send", requireAdmin, async (req, res) => {
     if (!title || !body) {
       return res.status(400).json({ message: "Title and message are required" });
     }
+    const safeUrl = url && /^(?:\/|https?:\/\/)/i.test(String(url).trim())
+      ? String(url).trim().slice(0, 300)
+      : "/";
+    const safeIcon = icon && /^(?:\/|https?:\/\/)/i.test(String(icon).trim())
+      ? String(icon).trim().slice(0, 300)
+      : "/icons/icon-192.png";
     const payload = JSON.stringify({
       title: String(title).slice(0, 120),
       body: String(body).slice(0, 300),
-      url: url ? String(url).slice(0, 300) : "/",
-      icon: icon ? String(icon).slice(0, 300) : "/icons/icon-192.png",
+      url: safeUrl,
+      icon: safeIcon,
     });
     const subs = await PushSub.find();
-    const vapid = {
-      publicKey: VAPID_PUBLIC_KEY,
-      privateKey: VAPID_PRIVATE_KEY,
-      subject: VAPID_SUBJECT,
-    };
-    let sent = 0,
-      removed = 0,
-      failed = 0;
-    const dead = [];
-    await Promise.all(
-      subs.map((s) =>
-        webpush
-          .sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload, { vapid })
-          .then((r) => {
-            if (r.gone) {
-              dead.push(s.endpoint);
-              removed++;
-            } else if (r.statusCode >= 200 && r.statusCode < 300) {
-              sent++;
-            } else {
-              failed++;
-            }
-          })
-          .catch(() => {
-            failed++;
-          })
-      )
-    );
-    if (dead.length) await PushSub.deleteMany({ endpoint: { $in: dead } });
-    res.json({ success: true, total: subs.length, sent, removed, failed });
+    const stats = await sendPushBatch(PushSub, subs, payload);
+    res.json(Object.assign({ success: true }, stats));
   } catch (err) {
     console.error("push send error:", err && err.message);
     res.status(500).json({ message: "Send failed" });
@@ -1003,6 +1175,16 @@ function maybeScanCarts() {
 // HEALTH + START
 // ============================================================
 app.get("/", (req, res) => res.send("ZULI Backend Running \ud83d\ude80"));
+app.get("/health", (req, res) => {
+  res.json({
+    ok: true,
+    status: "up",
+    dbReady: !!(mongoose.connection && mongoose.connection.readyState === 1),
+    products: PRICE_MAP.size,
+    pushEnabled: PUSH_ENABLED,
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log("Server running on port", PORT));

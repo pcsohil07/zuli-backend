@@ -12,6 +12,51 @@
 // The delivery app then puts the same key in Settings → Access key.
 // ============================================================
 const express = require("express");
+const crypto = require("crypto");
+
+function timingSafeMatch(aStr, bStr) {
+  const a = Buffer.from(String(aStr || ""));
+  const b = Buffer.from(String(bStr || ""));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeDeliveryOrderPatch(raw, id) {
+  const b = raw && typeof raw === "object" ? raw : {};
+  const allowedStatuses = ["new", "packed", "out", "delivered", "cancelled"];
+  const patch = { id: String(id).slice(0, 80), updatedAt: Date.now() };
+  if (typeof b.orderNo === "string") patch.orderNo = b.orderNo.slice(0, 80);
+  if (typeof b.customerName === "string") patch.customerName = b.customerName.slice(0, 120);
+  if (typeof b.phone === "string") patch.phone = b.phone.slice(0, 30);
+  if (typeof b.address === "string") patch.address = b.address.slice(0, 500);
+  if (typeof b.area === "string") patch.area = b.area.slice(0, 160);
+  if (b.amount != null && isFinite(Number(b.amount))) patch.amount = Math.max(0, Number(b.amount));
+  if (b.paymentType === "COD" || b.paymentType === "Prepaid") patch.paymentType = b.paymentType;
+  if (Array.isArray(b.items)) {
+    patch.items = b.items.slice(0, 100).map((it) => ({
+      name: String((it && it.name) || "Item").slice(0, 160),
+      qty: Math.max(1, Math.min(50, parseInt(it && it.qty, 10) || 1)),
+      price: Math.max(0, Number(it && it.price) || 0),
+    }));
+  }
+  if (typeof b.note === "string") patch.note = b.note.slice(0, 400);
+  if (allowedStatuses.indexOf(b.status) >= 0) patch.status = b.status;
+  if (typeof b.riderId === "string") patch.riderId = b.riderId.slice(0, 80);
+  if (typeof b.riderName === "string") patch.riderName = b.riderName.slice(0, 120);
+  if (b.timeline && typeof b.timeline === "object" && !Array.isArray(b.timeline)) {
+    const cleanTimeline = {};
+    allowedStatuses.forEach((st) => {
+      if (b.timeline[st] != null && isFinite(Number(b.timeline[st]))) {
+        cleanTimeline[st] = Number(b.timeline[st]);
+      }
+    });
+    patch.timeline = cleanTimeline;
+  }
+  if (b.deliveredAt != null && isFinite(Number(b.deliveredAt))) patch.deliveredAt = Number(b.deliveredAt);
+  if (typeof b.otp === "string") patch.otp = b.otp.slice(0, 12);
+  if (typeof b.source === "string" && (b.source === "manual" || b.source === "website")) patch.source = b.source;
+  if (b.createdAt != null && isFinite(Number(b.createdAt))) patch.createdAt = Number(b.createdAt);
+  return patch;
+}
 
 module.exports = function (mongoose, Order) {
   const router = express.Router();
@@ -47,12 +92,26 @@ module.exports = function (mongoose, Order) {
   // --- CORS + optional shared-key auth for /delivery/* ---
   const KEY = process.env.DELIVERY_KEY || "";
   const OWNER_PIN = process.env.DELIVERY_OWNER_PIN || process.env.ADMIN_PASSWORD || "";
+  const DELIVERY_ORIGINS = (process.env.DELIVERY_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const deliveryLoginAttempts = new Map();
+
   router.use("/delivery", function (req, res, next) {
-    res.set("Access-Control-Allow-Origin", "*");
+    const origin = req.headers.origin;
+    if (DELIVERY_ORIGINS.length) {
+      if (origin && DELIVERY_ORIGINS.includes(origin)) {
+        res.set("Access-Control-Allow-Origin", origin);
+        res.set("Vary", "Origin");
+      }
+    } else {
+      res.set("Access-Control-Allow-Origin", "*");
+    }
     res.set("Access-Control-Allow-Headers", "Content-Type, x-delivery-key");
     res.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") return res.sendStatus(204);
-    if (KEY && req.get("x-delivery-key") !== KEY)
+    if (KEY && !timingSafeMatch(req.get("x-delivery-key"), KEY))
       return res.status(401).json({ message: "Unauthorized" });
     next();
   });
@@ -64,9 +123,22 @@ module.exports = function (mongoose, Order) {
     res.json({ ownerAuthRequired: !!OWNER_PIN });
   });
   router.post("/delivery/login", function (req, res) {
+    const ip = req.ip || "unknown";
+    const now = Date.now();
+    const rec = deliveryLoginAttempts.get(ip) || { count: 0, first: now };
+    if (now - rec.first > 15 * 60 * 1000) {
+      rec.count = 0;
+      rec.first = now;
+    }
+    if (rec.count >= 10) {
+      return res.status(429).json({ ok: false, message: "Too many login attempts. Try again later." });
+    }
+    rec.count++;
+    deliveryLoginAttempts.set(ip, rec);
+
     const pin = req.body && req.body.pin != null ? String(req.body.pin) : "";
     if (!OWNER_PIN) return res.json({ ok: true, note: "no owner password set" });
-    return res.json({ ok: pin === String(OWNER_PIN) });
+    return res.json({ ok: timingSafeMatch(pin, OWNER_PIN) });
   });
 
   // --- customer feedback (from the WhatsApp rating link) ---
@@ -86,13 +158,22 @@ module.exports = function (mongoose, Order) {
   });
 
   // --- auto-import new WEBSITE orders onto the delivery board (on read) ---
+  const WEB_STATUS_MAP = {
+    Pending: "new",
+    Shipped: "packed",
+    "Out for Delivery": "out",
+    Delivered: "delivered",
+    Cancelled: "cancelled",
+  };
   async function importWebsiteOrders() {
     if (!Order) return;
     const recent = await Order.find({}).sort({ createdAt: -1 }).limit(200).lean();
     for (const o of recent) {
+      if (!o || !o.orderId || /^cancell?ed$/i.test(String(o.status || "").trim())) continue;
       const id = "web_" + o.orderId;
       if (await DeliveryOrder.findOne({ id }).lean()) continue;
       const created = o.createdAt ? new Date(o.createdAt).getTime() : Date.now();
+      const dStatus = WEB_STATUS_MAP[o.status] || "new";
       await DeliveryOrder.create({
         id,
         orderNo: o.orderId,
@@ -113,8 +194,8 @@ module.exports = function (mongoose, Order) {
           };
         }),
         note: o.couponCode ? "Coupon: " + o.couponCode : "",
-        status: "new",
-        timeline: { new: created },
+        status: dStatus,
+        timeline: { [dStatus]: created },
         riderId: "", riderName: "",
         source: "website",
         createdAt: created, updatedAt: Date.now(),
@@ -133,13 +214,23 @@ module.exports = function (mongoose, Order) {
     } catch (e) { console.error(e); res.status(500).json({ message: "error" }); }
   });
 
+  const DELIVERY_TO_WEB_STATUS = {
+    new: "Pending",
+    packed: "Shipped",
+    out: "Out for Delivery",
+    delivered: "Delivered",
+    cancelled: "Cancelled",
+  };
+
   // Upsert one order (manual add / status change / rider assign)
   router.post("/delivery/orders/:id", async function (req, res) {
     try {
-      const data = req.body || {};
-      data.id = req.params.id;
-      data.updatedAt = Date.now();
+      const data = sanitizeDeliveryOrderPatch(req.body, req.params.id);
       await DeliveryOrder.updateOne({ id: data.id }, { $set: data }, { upsert: true });
+      if (Order && data.id.indexOf("web_") === 0 && DELIVERY_TO_WEB_STATUS[data.status]) {
+        const orderId = data.id.slice(4);
+        Order.updateOne({ orderId: orderId }, { $set: { status: DELIVERY_TO_WEB_STATUS[data.status] } }).catch(function () {});
+      }
       res.json({ ok: true });
     } catch (e) { console.error(e); res.status(500).json({ message: "error" }); }
   });
@@ -156,8 +247,13 @@ module.exports = function (mongoose, Order) {
   });
   router.post("/delivery/riders/:id", async function (req, res) {
     try {
-      const data = req.body || {};
-      data.id = req.params.id;
+      const b = req.body && typeof req.body === "object" ? req.body : {};
+      const data = {
+        id: String(req.params.id).slice(0, 80),
+        name: String(b.name || "").slice(0, 120),
+        phone: String(b.phone || "").slice(0, 30),
+        active: b.active !== false,
+      };
       await Rider.updateOne({ id: data.id }, { $set: data }, { upsert: true });
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ message: "error" }); }
