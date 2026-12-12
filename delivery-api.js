@@ -85,6 +85,7 @@ module.exports = function (mongoose, Order) {
   const riderSchema = new mongoose.Schema({
     id: { type: String, unique: true },
     name: String, phone: String,
+    pin: { type: String, default: "" },
     active: { type: Boolean, default: true },
   });
   const Rider = mongoose.models.Rider || mongoose.model("Rider", riderSchema);
@@ -116,13 +117,7 @@ module.exports = function (mongoose, Order) {
     next();
   });
 
-  // --- owner auth (verified on the server; works across ALL devices) ---
-  // The owner password is your DELIVERY_OWNER_PIN, or ADMIN_PASSWORD if that
-  // is not set. If neither is set, the dashboard is open (not recommended).
-  router.get("/delivery/meta", function (req, res) {
-    res.json({ ownerAuthRequired: !!OWNER_PIN });
-  });
-  router.post("/delivery/login", function (req, res) {
+  function checkLoginRateLimit(req, res) {
     const ip = req.ip || "unknown";
     const now = Date.now();
     const rec = deliveryLoginAttempts.get(ip) || { count: 0, first: now };
@@ -131,14 +126,51 @@ module.exports = function (mongoose, Order) {
       rec.first = now;
     }
     if (rec.count >= 10) {
-      return res.status(429).json({ ok: false, message: "Too many login attempts. Try again later." });
+      res.status(429).json({ ok: false, message: "Too many login attempts. Try again later." });
+      return false;
     }
     rec.count++;
     deliveryLoginAttempts.set(ip, rec);
+    return true;
+  }
+
+  // --- owner auth (verified on the server; works across ALL devices) ---
+  // The owner password is your DELIVERY_OWNER_PIN, or ADMIN_PASSWORD if that
+  // is not set. If neither is set, the dashboard is open (not recommended).
+  router.get("/delivery/meta", function (req, res) {
+    res.json({ ownerAuthRequired: !!OWNER_PIN });
+  });
+  router.post("/delivery/login", function (req, res) {
+    if (!checkLoginRateLimit(req, res)) return;
 
     const pin = req.body && req.body.pin != null ? String(req.body.pin) : "";
     if (!OWNER_PIN) return res.json({ ok: true, note: "no owner password set" });
     return res.json({ ok: timingSafeMatch(pin, OWNER_PIN) });
+  });
+  router.post("/delivery/rider-login", async function (req, res) {
+    if (!checkLoginRateLimit(req, res)) return;
+    try {
+      const b = req.body && typeof req.body === "object" ? req.body : {};
+      const id = String(b.id || "").trim();
+      const pin = String(b.pin || "").trim();
+      if (!id) return res.status(400).json({ ok: false, message: "Select your name" });
+      if (!pin) return res.status(400).json({ ok: false, message: "Enter your PIN" });
+      const rider = await Rider.findOne({ id: id }).lean();
+      if (!rider || rider.active === false) {
+        return res.status(401).json({ ok: false, message: "Delivery boy not found or inactive" });
+      }
+      const savedPin = String(rider.pin || "").trim();
+      if (!savedPin) {
+        return res.status(403).json({ ok: false, message: "Ask the owner to set a PIN for you first" });
+      }
+      if (!timingSafeMatch(pin, savedPin)) {
+        return res.status(401).json({ ok: false, message: "Wrong PIN" });
+      }
+      return res.json({ ok: true, rider: { id: rider.id, name: rider.name } });
+    } catch (e) {
+      console.error(e);
+      return res.status(500).json({ ok: false, message: "Login error" });
+    }
   });
 
   // --- customer feedback (from the WhatsApp rating link) ---
@@ -270,10 +302,20 @@ module.exports = function (mongoose, Order) {
     catch (e) { res.status(500).json({ message: "error" }); }
   });
 
-  // Riders
+  // Riders (never expose PIN values to clients)
   router.get("/delivery/riders", async function (req, res) {
-    try { res.json(await Rider.find({}).lean()); }
-    catch (e) { res.status(500).json({ message: "error" }); }
+    try {
+      const list = await Rider.find({}).lean();
+      res.json(
+        list.map((r) => ({
+          id: r.id,
+          name: r.name || "",
+          phone: r.phone || "",
+          active: r.active !== false,
+          hasPin: !!(r.pin && String(r.pin).trim()),
+        }))
+      );
+    } catch (e) { res.status(500).json({ message: "error" }); }
   });
   router.post("/delivery/riders/:id", async function (req, res) {
     try {
@@ -284,6 +326,9 @@ module.exports = function (mongoose, Order) {
         phone: String(b.phone || "").slice(0, 30),
         active: b.active !== false,
       };
+      if (b.pin != null && String(b.pin).trim() !== "") {
+        data.pin = String(b.pin).trim().slice(0, 20);
+      }
       await Rider.updateOne({ id: data.id }, { $set: data }, { upsert: true });
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ message: "error" }); }
